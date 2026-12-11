@@ -1,85 +1,71 @@
 import network
-import rp2
 import time
 
+import watchdog
 
-class WIFI:
-    def __init__(
-        self,
-        country: str,
-        ssid: str,
-        password: str,
-        connect_timeout: int = 15,
-        retry_interval: int = 5,
-        max_retries: int = 12,
-    ):
-        self.country = country
-        self.ssid = ssid
-        self.password = password
-        self.connect_timeout = connect_timeout
-        self.retry_interval = retry_interval
-        self.max_retries = max_retries
-        self._wifi = None
 
-    def __enter__(self):
-        self.connect()
-        return self
+def connect_wifi(
+    ssid,
+    password,
+    wlan=None,
+    static_ip=None,
+    timeout=30,
+    force=False,
+):
+    """Connect to Wi-Fi and keep the connection open.
 
-    def __exit__(self, exc_type, exc_value, traceback):
-        self.disconnect()
+    static_ip: (ip, netmask, gateway, dns) or None for DHCP.
+    force: re-initialize the driver even if isconnected() is True.
+    """
+    if wlan is None:
+        wlan = network.WLAN(network.STA_IF)
 
-    def connect(self):
-        rp2.country(self.country)
+    if wlan.isconnected() and not force:
+        return wlan
 
-        for attempt in range(1, self.max_retries + 1):
-            print(
-                "wifi connect attempt: {}/{}".format(
-                    attempt,
-                    self.max_retries,
-                )
+    print("Connecting to Wi-Fi...")
+
+    try:
+        wlan.disconnect()
+    except Exception as e:
+        print("Wi-Fi disconnect failed:", e)
+
+    try:
+        wlan.active(False)
+    except Exception as e:
+        print("Wi-Fi deactivate failed:", e)
+
+    watchdog.sleep(1)
+
+    wlan.active(True)
+
+    if static_ip:
+        wlan.ifconfig(static_ip)
+
+    wlan.connect(ssid, password)
+
+    started = time.ticks_ms()
+
+    while not wlan.isconnected():
+        watchdog.feed()
+
+        status = wlan.status()
+        print("Wi-Fi status:", status)
+
+        elapsed = time.ticks_diff(time.ticks_ms(), started)
+
+        if elapsed >= timeout * 1000:
+            try:
+                wlan.disconnect()
+                wlan.active(False)
+            except Exception:
+                pass
+
+            raise RuntimeError(
+                "Wi-Fi connection timeout: status={}".format(status)
             )
 
-            # WLANドライバをいったん停止して状態を初期化する
-            self.disconnect()
-            time.sleep(1)
+        watchdog.sleep(1)
 
-            self._wifi = network.WLAN(network.STA_IF)
-            self._wifi.active(True)
-            time.sleep(1)
-
-            self._wifi.connect(self.ssid, self.password)
-
-            for _ in range(self.connect_timeout):
-                if self._wifi.isconnected():
-                    print("wifi connected:", self._wifi.ifconfig())
-                    return
-
-                status = self._wifi.status()
-                print("wifi status:", status)
-                time.sleep(1)
-
-            print("wifi connection timed out")
-            self.disconnect()
-            time.sleep(self.retry_interval)
-
-        raise RuntimeError("wifi reconnect failed")
-
-    def is_connected(self):
-        return self._wifi is not None and self._wifi.isconnected()
-
-    def disconnect(self):
-        if self._wifi is None:
-            return
-
-        try:
-            self._wifi.disconnect()
-        except Exception:
-            pass
-
-        try:
-            self._wifi.active(False)
-        except Exception:
-            pass
-
-        self._wifi = None
-
+    print("Wi-Fi connected:", wlan.ifconfig())
+    return wlan

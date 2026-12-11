@@ -1,10 +1,21 @@
-# Description: Configuration file for SwitchBot Meter and Plug Mini
-INTERVAL = 1
+# Configuration for SwitchBot Meter and Plug Mini.
+# Copy this file to config.py and fill in your values.
+# config.py is listed in .gitignore, so it is never committed.
+
+# Seconds to wait between rounds
+INTERVAL = 10
+
+# Hardware watchdog (resets the board if the program hangs).
+# Set False only while debugging.
+WATCHDOG = True
 
 # 2.4GHz Wi-fi only
 WIFI_SSID = 'your wifi SSID'
 WIFI_PASSWORD = 'your wifi password'
-COUNTRY = 'your country'  # JP, US, etc.
+COUNTRY = 'JP'  # JP, US, etc.
+
+# Static IP: (ip, netmask, gateway, dns), or None to use DHCP
+STATIC_IP = None
 
 # Meter
 METERS = [
@@ -17,10 +28,5 @@ METERS = [
 ZABBIX_SERVER = 'your.zabbix.server'
 ZABBIX_PORT = 10051
 
-# Zabbix item keys
-BATTERY_ITEM_KEY = 'switchbot.meter.battery'
-TEMPERATURE_ITEM_KEY = 'switchbot.meter.temperature'
-HUMIDITY_ITEM_KEY = 'switchbot.meter.humidity'
-POWER_ITEM_KEY = 'switchbot.plug.power'
-
+# Zabbix host for the Pico's own temperature
 ZABBIX_HOST = 'pico1'

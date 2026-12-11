@@ -4,12 +4,16 @@ import struct
 import time
 import re
 
+import watchdog
+
 
 class ZabbixClient:
-    def __init__(self, zabbix_server, zabbix_port, zabbix_host):
+    def __init__(self, zabbix_server, zabbix_port, zabbix_host, timeout=5):
         self.zabbix_server = str(zabbix_server)
         self.zabbix_port = int(zabbix_port)
         self.zabbix_host = str(zabbix_host)
+        # Seconds for connect and recv. Keep it under the watchdog timeout.
+        self.timeout = timeout
 
     def send(self, data):
         self.status = None
@@ -30,13 +34,21 @@ class ZabbixClient:
         sock = None
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.settimeout(self.timeout)
+            watchdog.feed()
             sock.connect((self.zabbix_server, self.zabbix_port))
+            watchdog.feed()
             sock.send(packet)
             time.sleep(0.5)
+            watchdog.feed()
             status = sock.recv(1024).decode('utf-8')
             re_status = re.compile(r'(\{.*\})')
             status = re_status.search(status).groups()[0]
             self.status = json.loads(status)
+
+        except Exception as e:
+            print(e)
+            raise
 
         finally:
             if sock:
