@@ -1,5 +1,7 @@
+import io
 import machine
 import rp2
+import sys
 import ubluetooth
 
 import config
@@ -32,6 +34,13 @@ def log(msg):
     except Exception as e:
         print(msg)
         print("log write failed:", e)
+
+
+def log_exception(prefix, e):
+    """Log the message and the traceback, so log.txt shows the line."""
+    buf = io.StringIO()
+    sys.print_exception(e, buf)
+    log("{}: {}\n{}".format(prefix, e, buf.getvalue().rstrip()))
 
 
 def reset_cause_name():
@@ -84,7 +93,7 @@ def send_zabbix_data(wlan, zc, zabbix_data):
         return wlan
 
     except Exception as recovery_error:
-        log("recovery failed: {}".format(recovery_error))
+        log_exception("recovery failed", recovery_error)
         watchdog.reboot()
 
 
@@ -176,5 +185,5 @@ except KeyboardInterrupt:
     watchdog.stop()
     print("Stopped by Ctrl-C. Watchdog stopped.")
 except Exception as fatal_error:
-    log("fatal: {}".format(fatal_error))
+    log_exception("fatal", fatal_error)
     watchdog.reboot()
