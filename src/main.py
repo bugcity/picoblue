@@ -1,86 +1,187 @@
-from bluebot import SwitchBotScanner, SwitchBotTempAndHumidSensorMeter, SwitchBotTempAndHumidSensorOutdoor, SwitchBotPlugMini
-from config import COUNTRY, WIFI_SSID, WIFI_PASSWORD, \
-    METERS, ZABBIX_SERVER, ZABBIX_PORT, \
-    BATTERY_ITEM_KEY, TEMPERATURE_ITEM_KEY, HUMIDITY_ITEM_KEY, POWER_ITEM_KEY, \
-    ZABBIX_HOST, INTERVAL
 import machine
+import rp2
 import time
-from wifi import WIFI
+import ubluetooth
+
+import config
+import logger
+import queue
+import watchdog
+from bluebot import (
+    SwitchBotTempAndHumidSensorMeter,
+    SwitchBotTempAndHumidSensorOutdoor,
+    SwitchBotPlugMini,
+)
+from picotemp import get_pico_temperature
+from wifi import connect_wifi
 from zabbix_client import ZabbixClient
 
 
+# Seconds to wait after boot before the watchdog starts.
+# Press Ctrl-C (or connect rshell / mpremote) during this window
+# to stop main.py without the watchdog resetting the board.
+STARTUP_GRACE_S = 5
+
+PICO_TEMPERATURE_ITEM_KEY = "switchbot.meter.temperature"
+
 switchbot_meters = {
-    'meter': SwitchBotTempAndHumidSensorMeter,
-    'outdoor-meter': SwitchBotTempAndHumidSensorOutdoor,
-    'plug-mini': SwitchBotPlugMini,
+    "meter": SwitchBotTempAndHumidSensorMeter,
+    "outdoor-meter": SwitchBotTempAndHumidSensorOutdoor,
+    "plug-mini": SwitchBotPlugMini,
 }
 
 
-def main():
-    sbs = SwitchBotScanner()
-    for meter_conf in METERS:
-        macaddr = meter_conf['MACADDR']
-        model = meter_conf['MODEL']
-        zabbix_host = meter_conf['ZABBIX_HOST']
-        meter = switchbot_meters[model](macaddr)
-        setattr(meter, 'zabbix_host', zabbix_host)
-        sbs.add(meter)
-
-    print('scan start')
-    sbs.scan(10000)
-    print('scan end')
-
-    with WIFI(COUNTRY, WIFI_SSID, WIFI_PASSWORD):
-        for client in sbs.clients.values():
-            if client.has_data:
-                if client.model == 'plug-mini':
-                    zabbix_data = {
-                        POWER_ITEM_KEY: client.power,
-                    }
-                else:
-                    zabbix_data = {
-                        BATTERY_ITEM_KEY: client.battery,
-                        TEMPERATURE_ITEM_KEY: client.temperature,
-                        HUMIDITY_ITEM_KEY: client.humidity,
-                    }
-                zc = ZabbixClient(ZABBIX_SERVER, ZABBIX_PORT, client.zabbix_host)
-                print(client.zabbix_host, zc.send(zabbix_data))
-
-        # rpi temp
-        sensor_temp = machine.ADC(4)
-        conversion_factor = 3.3 / 65535
-        reading = sensor_temp.read_u16() * conversion_factor
-        temperature = 27 - (reading - 0.706) / 0.001721
-        zabbix_data = {
-            TEMPERATURE_ITEM_KEY: temperature,
-        }
-        zc = ZabbixClient(ZABBIX_SERVER, ZABBIX_PORT, ZABBIX_HOST)
-        print(ZABBIX_HOST, zc.send(zabbix_data))
-
-failure_count = 0
-
-while True:
+def log(msg):
+    """Print and keep the message in log.txt on flash."""
     try:
-        main()
-        failure_count = 0
-
+        logger.info(msg)
     except Exception as e:
-        failure_count += 1
+        print(msg)
+        print("log write failed:", e)
+
+
+def reset_cause_name():
+    names = {}
+
+    for name in (
+        "PWRON_RESET",
+        "HARD_RESET",
+        "WDT_RESET",
+        "DEEPSLEEP_RESET",
+        "SOFT_RESET",
+    ):
+        value = getattr(machine, name, None)
+        if value is not None:
+            names[value] = name
+
+    cause = machine.reset_cause()
+    return names.get(cause, str(cause))
+
+
+def wifi_connect(wlan=None, force=False):
+    return connect_wifi(
+        config.WIFI_SSID,
+        config.WIFI_PASSWORD,
+        wlan=wlan,
+        static_ip=getattr(config, "STATIC_IP", None),
+        force=force,
+    )
+
+
+def send_zabbix_data(wlan, zc, zabbix_data):
+    try:
+        if not wlan.isconnected():
+            wlan = wifi_connect(wlan)
+
+        zc.send(zabbix_data)
+        return wlan
+
+    except Exception as send_error:
+        print("Zabbix send failed:", send_error)
+
+    try:
+        # isconnected()の結果にかかわらずWi-Fiを再初期化する
+        wlan = wifi_connect(wlan, force=True)
+
+        # 同じデータを1回だけ再送する
+        zc.send(zabbix_data)
+        print("Zabbix resend succeeded")
+
+        return wlan
+
+    except Exception as recovery_error:
+        log("recovery failed: {}".format(recovery_error))
+        watchdog.reboot()
+
+
+def startup():
+    rp2.country(config.COUNTRY)
+
+    log("boot: reset_cause={}".format(reset_cause_name()))
+
+    if getattr(config, "WATCHDOG", True):
         print(
-            "main error: {}, failure_count: {}".format(
-                e,
-                failure_count,
-            )
+            "Watchdog starts in {} s. "
+            "Press Ctrl-C now to stop main.py.".format(STARTUP_GRACE_S)
+        )
+        time.sleep(STARTUP_GRACE_S)
+        watchdog.start()
+        print("Watchdog started")
+    else:
+        print("Watchdog disabled by config")
+
+
+def main():
+    wlan = wifi_connect()
+
+    data_queue = queue.Queue()
+
+    ble = ubluetooth.BLE()
+    ble.active(True)
+
+    pico_zc = ZabbixClient(
+        config.ZABBIX_SERVER,
+        config.ZABBIX_PORT,
+        config.ZABBIX_HOST,
+    )
+
+    devices = []
+
+    for meter_conf in config.METERS:
+        zc = ZabbixClient(
+            config.ZABBIX_SERVER,
+            config.ZABBIX_PORT,
+            meter_conf["ZABBIX_HOST"],
         )
 
-        # WLANドライバを含めて完全に復旧させる
-        if failure_count >= 3:
-            print("rebooting pico")
-            time.sleep(2)
-            machine.reset()
+        device_class = switchbot_meters[meter_conf["MODEL"]]
 
-        time.sleep(10)
-        continue
+        device = device_class(
+            ble,
+            meter_conf["MACADDR"],
+            zc,
+            data_queue,
+        )
 
-    time.sleep(INTERVAL)
+        devices.append(device)
 
+    while True:
+        watchdog.feed()
+
+        for device in devices:
+            device.receive_data()
+
+        pico_data = {
+            PICO_TEMPERATURE_ITEM_KEY: get_pico_temperature(),
+        }
+
+        data_queue.put((pico_zc, pico_data))
+
+        while True:
+            item = data_queue.get()
+            if item is None:
+                break
+
+            zc, zabbix_data = item
+
+            if (
+                len(zabbix_data) == 1
+                and list(zabbix_data.keys())[0] == "info"
+            ):
+                continue
+
+            wlan = send_zabbix_data(
+                wlan,
+                zc,
+                zabbix_data,
+            )
+
+        watchdog.sleep(config.INTERVAL)
+
+
+try:
+    startup()
+    main()
+except Exception as fatal_error:
+    log("fatal: {}".format(fatal_error))
+    watchdog.reboot()

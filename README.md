@@ -15,34 +15,45 @@ This script operates on Raspberry Pi Pico W using MicroPython, fetching temperat
     git clone https://github.com/bugcity/picoblue.git
     ```
 
-2. Open the `config.py` file and edit the following settings:
+2. Copy `src/config_example.py` to `src/config.py` and edit it.
+   `config.py` holds your Wi-Fi password, so it is listed in `.gitignore` and never committed.
 
     ```python
     # config.py
+    INTERVAL = 10          # seconds between rounds
+    WATCHDOG = True        # hardware watchdog; set False only while debugging
 
     # 2.4GHz Wi-fi only
     WIFI_SSID = 'your wifi SSID'
     WIFI_PASSWORD = 'your wifi password'
-    COUNTRY = 'your country'  # JP, US, etc.
+    COUNTRY = 'JP'         # JP, US, etc.
+    STATIC_IP = None       # or ('192.168.0.10', '255.255.255.0', '192.168.0.1', '192.168.0.1')
 
-    # Meter
     METERS = [
         {'MACADDR': '00:11:22:33:44:55', 'MODEL': 'meter', 'ZABBIX_HOST': 'host name meter'},
         {'MACADDR': 'aa:bb:cc:dd:ee:ff', 'MODEL': 'outdoor-meter', 'ZABBIX_HOST': 'host name outdoor-meter'},
         {'MACADDR': 'dd:bb:cc:dd:ee:ff', 'MODEL': 'plug-mini', 'ZABBIX_HOST': 'host name plug-mini'},
     ]
 
-    # Zabbix
     ZABBIX_SERVER = 'your.zabbix.server'
     ZABBIX_PORT = 10051
+    ZABBIX_HOST = 'pico1'  # host for the Pico's own temperature
+    ```
 
-    # Zabbix item keys
-    BATTERY_ITEM_KEY = 'switchbot.meter.battery'
-    TEMPERATURE_ITEM_KEY = 'switchbot.meter.temperature'
-    HUMIDITY_ITEM_KEY = 'switchbot.meter.humidity'
-    POWER_ITEM_KEY = 'switchbot.plug.power'```
+3. Copy all files in `src/` (including your `config.py`) to the Pico W, for example with `poe push`.
 
-    Adjust the values for each item according to the information for your SwitchBot Hub Mini and Zabbix server.
+## How it recovers
+
+- Wi-Fi stays connected. Each device is read in turn and the results are sent to Zabbix through a queue.
+- If a send fails, Wi-Fi is re-initialized and the same data is sent once more. If that also fails, the board is reset.
+- A hardware watchdog (about 8 seconds) resets the board if the program stops anywhere, including BLE waits and Zabbix sockets.
+- On every boot the reset cause (power-on or watchdog) is appended to `log.txt` on the Pico, together with recovery failures and fatal errors.
+
+## Updating files on the Pico
+
+The watchdog cannot be stopped once it starts. After power-on or reset, `main.py` waits 5 seconds before starting it.
+Connect with rshell or mpremote (or press Ctrl-C) within those 5 seconds to stop `main.py` and copy files safely.
+Alternatively set `WATCHDOG = False` in `config.py` while debugging.
 
 ## License
 

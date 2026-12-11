@@ -1,6 +1,8 @@
 import ubluetooth
 import time
 
+import watchdog
+
 
 class SwitchBotDevice:
     def __init__(self, ble, address, zc, data_queue):
@@ -121,6 +123,7 @@ class GATTDevice(SwitchBotDevice):
                     )
                     break
 
+                watchdog.feed()
                 time.sleep_ms(100)
 
         except Exception as e:
@@ -338,6 +341,7 @@ class GATTDevice(SwitchBotDevice):
                         "GATT connection failed"
                     )
 
+                watchdog.feed()
                 time.sleep_ms(100)
 
             started = time.ticks_ms()
@@ -358,6 +362,7 @@ class GATTDevice(SwitchBotDevice):
                         "GATT disconnected before notification"
                     )
 
+                watchdog.feed()
                 time.sleep_ms(100)
 
         except Exception as e:
@@ -587,6 +592,7 @@ class AdvertiseDevice(SwitchBotDevice):
                         "BLE scan timeout"
                     )
 
+                watchdog.feed()
                 time.sleep_ms(100)
 
             self.info("Stop BLE scan.")
