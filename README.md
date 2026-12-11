@@ -46,14 +46,14 @@ This script operates on Raspberry Pi Pico W using MicroPython, fetching temperat
 
 - Wi-Fi stays connected. Each device is read in turn and the results are sent to Zabbix through a queue.
 - If a send fails, Wi-Fi is re-initialized and the same data is sent once more. If that also fails, the board is reset.
-- A hardware watchdog (about 8 seconds) resets the board if the program stops anywhere, including BLE waits and Zabbix sockets.
+- A watchdog resets the board if the program stops feeding it for 30 seconds anywhere, including BLE waits and Zabbix sockets. It runs from a timer interrupt, so Ctrl-C stops it.
 - On every boot the reset cause (power-on or watchdog) is appended to `log.txt` on the Pico, together with recovery failures and fatal errors.
 
 ## Updating files on the Pico
 
-The watchdog cannot be stopped once it starts. After power-on or reset, `main.py` waits 5 seconds before starting it.
-Connect with rshell or mpremote (or press Ctrl-C) within those 5 seconds to stop `main.py` and copy files safely.
-Alternatively set `WATCHDOG = False` in `config.py` while debugging.
+Thonny, rshell and mpremote send Ctrl-C when they connect. That stops `main.py` and the watchdog, so files can be copied at any time.
+A soft reset (Ctrl-D) runs `main.py` again and restarts the watchdog.
+Set `WATCHDOG = False` in `config.py` to run without it while debugging.
 
 ## License
 

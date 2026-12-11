@@ -1,6 +1,5 @@
 import machine
 import rp2
-import time
 import ubluetooth
 
 import config
@@ -16,11 +15,6 @@ from picotemp import get_pico_temperature
 from wifi import connect_wifi
 from zabbix_client import ZabbixClient
 
-
-# Seconds to wait after boot before the watchdog starts.
-# Press Ctrl-C (or connect rshell / mpremote) during this window
-# to stop main.py without the watchdog resetting the board.
-STARTUP_GRACE_S = 5
 
 PICO_TEMPERATURE_ITEM_KEY = "switchbot.meter.temperature"
 
@@ -100,13 +94,8 @@ def startup():
     log("boot: reset_cause={}".format(reset_cause_name()))
 
     if getattr(config, "WATCHDOG", True):
-        print(
-            "Watchdog starts in {} s. "
-            "Press Ctrl-C now to stop main.py.".format(STARTUP_GRACE_S)
-        )
-        time.sleep(STARTUP_GRACE_S)
         watchdog.start()
-        print("Watchdog started")
+        print("Watchdog started. Ctrl-C stops main.py and the watchdog.")
     else:
         print("Watchdog disabled by config")
 
@@ -182,6 +171,10 @@ def main():
 try:
     startup()
     main()
+except KeyboardInterrupt:
+    # Thonny, rshell and mpremote send Ctrl-C when they connect.
+    watchdog.stop()
+    print("Stopped by Ctrl-C. Watchdog stopped.")
 except Exception as fatal_error:
     log("fatal: {}".format(fatal_error))
     watchdog.reboot()
