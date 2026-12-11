@@ -263,10 +263,10 @@ class GATTDevice(SwitchBotDevice):
                 # _IRQ_GATTC_NOTIFY
                 conn_handle, value_handle, notify_data = data
 
-                if (
-                    conn_handle == self.conn_handle
-                    and value_handle == self.value_handle
-                ):
+                # The plug answers on its TX characteristic, not on the
+                # RX characteristic that value_handle points to, so only
+                # check the connection (as switchbotpico does).
+                if conn_handle == self.conn_handle:
                     self.on_rx_notification(bytes(notify_data))
 
         except Exception as e:
