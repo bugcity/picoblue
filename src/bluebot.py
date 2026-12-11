@@ -91,6 +91,18 @@ class GATTDevice(SwitchBotDevice):
             self.connecting = False
             raise
 
+    def cancel_connect(self):
+        # MicroPython's BTstack never times out gap_connect(). An attempt
+        # that did not finish stays pending, and the next gap_connect()
+        # fails until it is cancelled.
+        try:
+            self.ble.gap_connect(None)
+            self.info(
+                "Cancelled connection attempt to {}".format(self.address)
+            )
+        except Exception:
+            pass
+
     def disconnect(self):
         if self.conn_handle is None:
             self.connected = False
@@ -109,7 +121,9 @@ class GATTDevice(SwitchBotDevice):
 
             started = time.ticks_ms()
 
-            while self.connected:
+            # Wait for the disconnect event itself, not only for the
+            # connected flag, so the IRQ handler is still set when it comes.
+            while self.conn_handle is not None:
                 elapsed = time.ticks_diff(
                     time.ticks_ms(),
                     started,
@@ -152,10 +166,8 @@ class GATTDevice(SwitchBotDevice):
                 # _IRQ_PERIPHERAL_DISCONNECT
                 conn_handle, _, _ = data
 
-                if (
-                    self.conn_handle is None
-                    or conn_handle == self.conn_handle
-                ):
+                # Ignore a disconnect of an older connection.
+                if conn_handle == self.conn_handle:
                     self.on_disconnect()
 
             elif event == 9:
@@ -374,10 +386,17 @@ class GATTDevice(SwitchBotDevice):
             )
 
         finally:
-            if self.conn_handle is not None:
+            never_connected = self.conn_handle is None
+
+            if not never_connected:
                 self.disconnect()
 
             self.ble.irq(None)
+
+            if never_connected:
+                # After irq(None), so the cancelled attempt's event is
+                # dropped instead of being taken for a new connection.
+                self.cancel_connect()
 
 
 class SwitchBotPlugMini(GATTDevice):
