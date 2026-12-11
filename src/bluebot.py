@@ -1,170 +1,738 @@
 import ubluetooth
-import ubinascii
-from micropython import const
-import uasyncio as asyncio
-from utime import sleep
+import time
 
 
-_IRQ_SCAN_RESULT = const(5)
-_IRQ_SCAN_DONE = const(6)
-
-
-class BLEScanner:
-    def __init__(self, ble, clients):
-        self.clients = clients
+class SwitchBotDevice:
+    def __init__(self, ble, address, zc, data_queue):
         self.ble = ble
-        self.ble.active(True)
-        self.ble.irq(self._irq_handler)
+        self.address = address.lower()
+        self.zc = zc
+        self.data_queue = data_queue
+        self.done = False
 
-    def call_client(self, client, adv_type, adv_data):
+    def decode_data(self, data):
+        raise NotImplementedError("Must be implemented in subclass")
 
-        i = 0
-        while i < len(adv_data):
-            length = adv_data[i]
-            type = adv_data[i + 1]
-            data = adv_data[i + 2:i + length + 1]
-            client.scaned(type, adv_type, data)
-            i += length + 1
+    def receive_data(self):
+        raise NotImplementedError("Must be implemented in subclass")
+
+    def is_done(self):
+        raise NotImplementedError("Must be implemented in subclass")
+
+    def log(self, level, msg):
+        print(msg)
+        data = {level: msg}
+        self.data_queue.put((self.zc, data))
+
+    def info(self, msg):
+        self.log("info", msg)
+
+    def error(self, msg):
+        self.log("error", msg)
+
+
+class GATTDevice(SwitchBotDevice):
+    CONNECT_TIMEOUT_MS = 10000
+    NOTIFICATION_TIMEOUT_MS = 10000
+    DISCONNECT_TIMEOUT_MS = 3000
+
+    def __init__(
+        self,
+        ble,
+        address,
+        zc,
+        data_queue,
+        service_uuid,
+        tx_uuid,
+        rx_uuid,
+    ):
+        super().__init__(ble, address, zc, data_queue)
+
+        self.connected = False
+        self.connecting = False
+
+        self.service_uuid = ubluetooth.UUID(service_uuid)
+        self.tx_uuid = ubluetooth.UUID(tx_uuid)
+        self.rx_uuid = ubluetooth.UUID(rx_uuid)
+
+        self.conn_handle = None
+        self.value_handle = None
+        self.start_handle = None
+        self.end_handle = None
+        self.found_service = False
+
+    def clear_handle(self):
+        self.conn_handle = None
+        self.value_handle = None
+        self.start_handle = None
+        self.end_handle = None
+        self.found_service = False
+
+    def connect(self):
+        self.info(
+            "Connecting to GATT device at {}...".format(self.address)
+        )
+
+        self.clear_handle()
+        self.connected = False
+        self.connecting = True
+
+        try:
+            mac_address_bin = bytes(
+                int(value, 16)
+                for value in self.address.split(":")
+            )
+
+            self.ble.gap_connect(0, mac_address_bin)
+
+        except Exception:
+            self.connecting = False
+            raise
+
+    def disconnect(self):
+        if self.conn_handle is None:
+            self.connected = False
+            self.connecting = False
+            self.clear_handle()
+            return
+
+        conn_handle = self.conn_handle
+
+        try:
+            self.info(
+                "Disconnecting from {}...".format(self.address)
+            )
+
+            self.ble.gap_disconnect(conn_handle)
+
+            started = time.ticks_ms()
+
+            while self.connected:
+                elapsed = time.ticks_diff(
+                    time.ticks_ms(),
+                    started,
+                )
+
+                if elapsed >= self.DISCONNECT_TIMEOUT_MS:
+                    self.error(
+                        "BLE disconnect timeout: {}".format(
+                            self.address
+                        )
+                    )
+                    break
+
+                time.sleep_ms(100)
+
+        except Exception as e:
+            self.error(
+                "Failed to disconnect from {} with error: {}".format(
+                    self.address,
+                    e,
+                )
+            )
+
+        finally:
+            self.connected = False
+            self.connecting = False
+            self.clear_handle()
+
+    def bt_irq(self, event, data):
+        try:
+            if event == 7:
+                # _IRQ_PERIPHERAL_CONNECT
+                conn_handle, _, _ = data
+
+                self.conn_handle = conn_handle
+                self.ble.gattc_discover_services(conn_handle)
+
+            elif event == 8:
+                # _IRQ_PERIPHERAL_DISCONNECT
+                conn_handle, _, _ = data
+
+                if (
+                    self.conn_handle is None
+                    or conn_handle == self.conn_handle
+                ):
+                    self.on_disconnect()
+
+            elif event == 9:
+                # _IRQ_GATTC_SERVICE_RESULT
+                conn_handle, start_handle, end_handle, uuid = data
+
+                if (
+                    conn_handle == self.conn_handle
+                    and uuid == self.service_uuid
+                ):
+                    self.start_handle = start_handle
+                    self.end_handle = end_handle
+                    self.found_service = True
+
+            elif event == 10:
+                # _IRQ_GATTC_SERVICE_DONE
+                conn_handle, status = data
+
+                if conn_handle != self.conn_handle:
+                    return
+
+                if status != 0:
+                    raise RuntimeError(
+                        "GATT service discovery failed: status={}".format(
+                            status
+                        )
+                    )
+
+                if not self.found_service:
+                    raise RuntimeError(
+                        "GATT service not found"
+                    )
+
+                self.ble.gattc_discover_characteristics(
+                    self.conn_handle,
+                    self.start_handle,
+                    self.end_handle,
+                )
+
+            elif event == 11:
+                # _IRQ_GATTC_CHARACTERISTIC_RESULT
+                (
+                    conn_handle,
+                    _,
+                    value_handle,
+                    _,
+                    uuid,
+                ) = data
+
+                if (
+                    conn_handle == self.conn_handle
+                    and uuid == self.rx_uuid
+                ):
+                    self.value_handle = value_handle
+
+            elif event == 12:
+                # _IRQ_GATTC_CHARACTERISTIC_DONE
+                conn_handle, status = data
+
+                if conn_handle != self.conn_handle:
+                    return
+
+                if status != 0:
+                    raise RuntimeError(
+                        "GATT characteristic discovery failed: "
+                        "status={}".format(status)
+                    )
+
+                if self.value_handle is None:
+                    raise RuntimeError(
+                        "GATT RX characteristic not found"
+                    )
+
+                self.connecting = False
+                self.on_connect()
+
+            elif event == 17:
+                # _IRQ_GATTC_WRITE_DONE
+                conn_handle, value_handle, status = data
+
+                if (
+                    conn_handle == self.conn_handle
+                    and value_handle == self.value_handle
+                    and status != 0
+                ):
+                    raise RuntimeError(
+                        "GATT write failed: status={}".format(
+                            status
+                        )
+                    )
+
+            elif event == 18:
+                # _IRQ_GATTC_NOTIFY
+                conn_handle, value_handle, notify_data = data
+
+                if (
+                    conn_handle == self.conn_handle
+                    and value_handle == self.value_handle
+                ):
+                    self.on_rx_notification(bytes(notify_data))
+
+        except Exception as e:
+            self.connecting = False
+            self.error(
+                "Error in bt_irq for {}: {}".format(
+                    self.address,
+                    e,
+                )
+            )
+
+    def on_connect(self):
+        self.connected = True
+        self.connecting = False
+        self.enable_notifications()
+
+    def on_disconnect(self):
+        self.info(
+            "Disconnected from {}".format(self.address)
+        )
+
+        self.connected = False
+        self.connecting = False
+        self.clear_handle()
+
+    def enable_notifications(self):
+        self.info(
+            "Enabling notifications for {}...".format(
+                self.address
+            )
+        )
+
+        command = self.send_command()
+
+        self.ble.gattc_write(
+            self.conn_handle,
+            self.value_handle,
+            command,
+            1,
+        )
+
+    def send_command(self):
+        raise NotImplementedError(
+            "Must be implemented in subclass"
+        )
+
+    def on_rx_notification(self, data):
+        decoded_data = self.decode_data(data)
+
+        if decoded_data:
+            self.info(
+                "put {}".format(decoded_data)
+            )
+            self.data_queue.put(
+                (self.zc, decoded_data)
+            )
+
+    def receive_data(self):
+        self.done = False
+        self.connected = False
+        self.connecting = False
+        self.clear_handle()
+
+        self.ble.irq(self.bt_irq)
+
+        try:
+            self.connect()
+
+            started = time.ticks_ms()
+
+            while not self.connected:
+                elapsed = time.ticks_diff(
+                    time.ticks_ms(),
+                    started,
+                )
+
+                if elapsed >= self.CONNECT_TIMEOUT_MS:
+                    raise RuntimeError(
+                        "GATT connection timeout"
+                    )
+
+                if not self.connecting:
+                    raise RuntimeError(
+                        "GATT connection failed"
+                    )
+
+                time.sleep_ms(100)
+
+            started = time.ticks_ms()
+
+            while not self.done:
+                elapsed = time.ticks_diff(
+                    time.ticks_ms(),
+                    started,
+                )
+
+                if elapsed >= self.NOTIFICATION_TIMEOUT_MS:
+                    raise RuntimeError(
+                        "GATT notification timeout"
+                    )
+
+                if not self.connected:
+                    raise RuntimeError(
+                        "GATT disconnected before notification"
+                    )
+
+                time.sleep_ms(100)
+
+        except Exception as e:
+            self.error(
+                "Failed to receive from {}: {}".format(
+                    self.address,
+                    e,
+                )
+            )
+
+        finally:
+            if self.conn_handle is not None:
+                self.disconnect()
+
+            self.ble.irq(None)
+
+
+class SwitchBotPlugMini(GATTDevice):
+    def __init__(self, ble, address, zc, data_queue):
+        service_uuid = (
+            "cba20d00-224d-11e6-9fb8-0002a5d5c51b"
+        )
+        tx_uuid = (
+            "cba20003-224d-11e6-9fb8-0002a5d5c51b"
+        )
+        rx_uuid = (
+            "cba20002-224d-11e6-9fb8-0002a5d5c51b"
+        )
+
+        super().__init__(
+            ble,
+            address,
+            zc,
+            data_queue,
+            service_uuid,
+            tx_uuid,
+            rx_uuid,
+        )
+
+    def send_command(self):
+        return bytearray(
+            [0x57, 0x0F, 0x51, 0x06]
+        )
+
+    def decode_data(self, resp):
+        if len(resp) < 15:
+            raise ValueError(
+                "Plug Mini response is too short: {}".format(
+                    len(resp)
+                )
+            )
+
+        self.done = True
+
+        return {
+            "switchbot.plug.status": resp[0],
+            "switchbot.plug.on_time":
+                (resp[7] << 8) | resp[8],
+            "switchbot.plug.power":
+                ((resp[13] << 8) | resp[14]) / 10,
+            "switchbot.plug.voltage":
+                ((resp[9] << 8) | resp[10]) / 10,
+            "switchbot.plug.electric":
+                (resp[11] << 8) | resp[12],
+            "switchbot.plug.today_energy_used":
+                (
+                    (resp[1] << 16)
+                    | (resp[2] << 8)
+                    | resp[3]
+                ),
+            "switchbot.plug.yesterday_energy_used":
+                (
+                    (resp[4] << 16)
+                    | (resp[5] << 8)
+                    | resp[6]
+                ),
+        }
+
+    def is_done(self):
+        return self.done
+
+
+class AdvertiseDevice(SwitchBotDevice):
+    SCAN_DURATION_MS = 10000
+    SCAN_TIMEOUT_MS = 12000
+
+    def decode_data(self, adv_type, adv_data):
+        raise NotImplementedError(
+            "Must be implemented in subclass"
+        )
 
     def _irq_handler(self, event, data):
-        if event == _IRQ_SCAN_RESULT:
-            addr_type, addr, adv_type, rssi, adv_data = data
-            addr_str = ':'.join(['{:02x}'.format(b) for b in addr])
-            if addr_str in self.clients.keys():
-                client = self.clients[addr_str]
-                self.call_client(client, adv_type, adv_data)
+        try:
+            if event == 5:
+                # _IRQ_SCAN_RESULT
+                (
+                    addr_type,
+                    addr,
+                    adv_type,
+                    rssi,
+                    adv_data,
+                ) = data
 
-    def start(self, duration_ms):
-        self.ble.gap_scan(duration_ms, 30000, 30000, True)
+                self.on_advertise(
+                    addr_type,
+                    bytes(addr),
+                    adv_type,
+                    rssi,
+                    bytes(adv_data),
+                )
 
-    def stop(self):
-        self.ble.gap_scan(None)
+            elif event == 6:
+                # _IRQ_SCAN_DONE
+                self.done = True
 
+        except Exception as e:
+            self.error(
+                "Error in BLE scan IRQ for {}: {}".format(
+                    self.address,
+                    e,
+                )
+            )
 
-class SwitchBotScanner:
-    def __init__(self):
-        self.clients = {}
-        self.done_clients = 0
+    def on_advertise(
+        self,
+        addr_type,
+        addr,
+        adv_type,
+        rssi,
+        adv_data,
+    ):
+        addr_str = ":".join(
+            "{:02x}".format(value)
+            for value in addr
+        )
 
-    def add(self, client):
-        self.clients[client.macaddr] = client
+        if addr_str != self.address:
+            return
 
-    def clienthas_data(self, macaddr):
-        self.done_clients += 1
+        index = 0
 
-    def scan(self, duration):
-        self.done_clients = 0
-        ble = ubluetooth.BLE()
-        self.scanner = BLEScanner(ble, self.clients)
-        self.scanner.start(duration)
-        remain = int(duration / 0.5)
-        all_clients = len(self.clients)
-        while self.done_clients < all_clients:
-            remain -= 1
-            if remain <= 0:
+        while index < len(adv_data):
+            length = adv_data[index]
+
+            if length == 0:
                 break
-            asyncio.sleep(0.5)
-        self.scanner.stop()
-        del self.scanner
-        del ble
-        return not (self.done_clients < all_clients)
+
+            end = index + length + 1
+
+            if end > len(adv_data):
+                self.error(
+                    "Invalid advertisement length from {}".format(
+                        self.address
+                    )
+                )
+                break
+
+            data = adv_data[index:end]
+            index = end
+
+            try:
+                decoded_data = self.decode_data(
+                    adv_type,
+                    data,
+                )
+
+                if not decoded_data:
+                    continue
+
+                self.done = self.is_done()
+
+                self.data_queue.put(
+                    (self.zc, decoded_data)
+                )
+
+                self.info(
+                    "Advertise received from {}: {}".format(
+                        self.address,
+                        decoded_data,
+                    )
+                )
+
+                if self.done:
+                    try:
+                        self.ble.gap_scan(None)
+                    except Exception:
+                        pass
+
+                    break
+
+            except Exception as e:
+                self.error(
+                    "Error in on_advertise for {}: {}".format(
+                        self.address,
+                        e,
+                    )
+                )
+
+    def receive_data(self):
+        self.done = False
+        self.ble.irq(self._irq_handler)
+
+        try:
+            self.info(
+                "Starting BLE scan for {}...".format(
+                    self.address
+                )
+            )
+
+            self.ble.gap_scan(
+                self.SCAN_DURATION_MS,
+                30000,
+                30000,
+                True,
+            )
+
+            started = time.ticks_ms()
+
+            while not self.done:
+                elapsed = time.ticks_diff(
+                    time.ticks_ms(),
+                    started,
+                )
+
+                if elapsed >= self.SCAN_TIMEOUT_MS:
+                    raise RuntimeError(
+                        "BLE scan timeout"
+                    )
+
+                time.sleep_ms(100)
+
+            self.info("Stop BLE scan.")
+
+        except Exception as e:
+            self.error(
+                "Error in receive_data for {}: {}".format(
+                    self.address,
+                    e,
+                )
+            )
+
+        finally:
+            try:
+                self.ble.gap_scan(None)
+            except Exception:
+                pass
+
+            self.ble.irq(None)
 
 
-class SwitchBotSensor:
+class SwitchBotTempAndHumidSensorMeter(
+    AdvertiseDevice
+):
+    def decode_data(self, adv_type, adv_data):
+        if len(adv_data) < 10:
+            return {}
 
-    def __init__(self, macaddr):
-        self.done_callback = None
-        self.macaddr = macaddr
-        self.clear_data()
+        if not (
+            adv_type == 4
+            and adv_data[1] == 0x16
+        ):
+            return {}
 
-    def scan_done(self):
-        self.has_data = True
-        if self.done_callback:
-            self.done_callback(self.macaddr)
+        self.done = True
 
-    def clear_data(self):
-        self.has_data = False
+        battery = adv_data[6] & 0b01111111
+        humidity = adv_data[9] & 0b01111111
 
+        temperature = (
+            (adv_data[7] & 0b00001111) / 10
+            + (adv_data[8] & 0b01111111)
+        )
 
-class SwitchBotTempAndHumidSensor(SwitchBotSensor):
+        is_temperature_above_freezing = (
+            adv_data[8] & 0b10000000
+        )
 
-    def __init__(self, macaddr):
-        super().__init__(macaddr)
-        self.model = 'meter'
+        if not is_temperature_above_freezing:
+            temperature = -temperature
 
-    def clear_data(self):
-        super().clear_data()
-        self.battery = None
-        self.humidity = None
-        self.temperature = None
+        return {
+            "switchbot.meter.battery": battery,
+            "switchbot.meter.humidity": humidity,
+            "switchbot.meter.temperature": temperature,
+        }
 
-
-class SwitchBotTempAndHumidSensorMeter(SwitchBotTempAndHumidSensor):
-
-    def extract_data(self, data):
-        self.battery = data[4] & 0b01111111
-        self.humidity = data[7] & 0b01111111
-        self.temperature = (data[5] & 0b00001111) / 10 + (data[6] & 0b01111111)
-        isTemperatureAboveFreezing = data[6] & 0b10000000
-        if not isTemperatureAboveFreezing:
-            self.temperature = -self.temperature
-
-    def scaned(self, type, adv_type, data):
-        if self.has_data:
-            return
-        if type == 0x16 and adv_type == 4:
-            self.extract_data(data)
-            self.scan_done()
+    def is_done(self):
+        return self.done
 
 
-class SwitchBotTempAndHumidSensorOutdoor(SwitchBotTempAndHumidSensor):
+class SwitchBotTempAndHumidSensorOutdoor(
+    AdvertiseDevice
+):
+    def __init__(
+        self,
+        ble,
+        address,
+        zc,
+        data_queue,
+    ):
+        super().__init__(
+            ble,
+            address,
+            zc,
+            data_queue,
+        )
 
-    def clear_data(self):
-        super().clear_data()
-        self.scan_finished_service = False
-        self.scan_finished_manufacturer = False
+        self.recv_decode_service_data = False
+        self.recv_decode_manufacturer_data = False
 
-    def extract_service_data(self, data):
-        self.battery = data[4] & 0b01111111
+    def decode_data(self, adv_type, adv_data):
+        if (
+            adv_type == 4
+            and len(adv_data) >= 3
+            and adv_data[1] == 0x16
+            and not self.recv_decode_service_data
+        ):
+            self.recv_decode_service_data = True
+            return self.decode_service_data(adv_data)
 
-    def extract_manufacturer_data(self, data):
-        self.humidity = data[12] & 0b01111111
-        self.temperature = (data[10] & 0b00001111) / 10 + (data[11] & 0b01111111)
-        isTemperatureAboveFreezing = (data[11] & 0b10000000)
-        if not isTemperatureAboveFreezing:
-            self.temperature = -self.temperature
+        if (
+            adv_type == 0
+            and len(adv_data) >= 15
+            and adv_data[1] == 0xFF
+            and not self.recv_decode_manufacturer_data
+        ):
+            self.recv_decode_manufacturer_data = True
+            return self.decode_manufacturer_data(adv_data)
 
-    def scaned(self, type, adv_type, data):
-        if self.has_data:
-            return
-        if not self.scan_finished_service and type == 0x16 and adv_type == 4:
-            self.extract_service_data(data)
-            self.scan_finished_service = True
-        if not self.scan_finished_manufacturer and type == 0xff and adv_type == 0:
-            self.extract_manufacturer_data(data)
-            self.scan_finished_manufacturer = True
-        if self.scan_finished_service and self.scan_finished_manufacturer:
-            self.scan_done()
+        return {}
 
+    def decode_service_data(self, adv_data):
+        if len(adv_data) < 3:
+            raise ValueError(
+                "Outdoor service data is too short"
+            )
 
-class SwitchBotPlugMini(SwitchBotSensor):
+        return {
+            "switchbot.meter.battery":
+                adv_data[2] & 0b01111111
+        }
 
-    def __init__(self, macaddr):
-        super().__init__(macaddr)
-        self.model = 'plug-mini'
+    def decode_manufacturer_data(self, adv_data):
+        if len(adv_data) < 15:
+            raise ValueError(
+                "Outdoor manufacturer data is too short"
+            )
 
-    def clear_data(self):
-        super().clear_data()
-        self.overload = None
-        self.power = None
+        humidity = adv_data[14] & 0b01111111
 
-    def extract_manufacturer_data(self, data):
-        self.overload = (data[12] & 0b10000000) >> 7
-        self.power = (((data[12] << 8) + data[13]) & 0x7fff) / 10
+        temperature = (
+            (adv_data[12] & 0b00001111) / 10
+            + (adv_data[13] & 0b01111111)
+        )
 
-    def scaned(self, type, adv_type, data):
-        if self.has_data:
-            return
-        if type == 0xff and adv_type == 0:
-            self.extract_manufacturer_data(data)
-            self.scan_done()
+        is_temperature_above_freezing = (
+            adv_data[13] & 0b10000000
+        )
+
+        if not is_temperature_above_freezing:
+            temperature = -temperature
+
+        return {
+            "switchbot.meter.humidity": humidity,
+            "switchbot.meter.temperature": temperature,
+        }
+
+    def receive_data(self):
+        self.recv_decode_service_data = False
+        self.recv_decode_manufacturer_data = False
+
+        super().receive_data()
+
+    def is_done(self):
+        return (
+            self.recv_decode_service_data
+            and self.recv_decode_manufacturer_data
+        )
