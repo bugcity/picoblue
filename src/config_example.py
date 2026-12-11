@@ -5,7 +5,7 @@
 # Seconds to wait between rounds
 INTERVAL = 10
 
-# Hardware watchdog (resets the board if the program hangs).
+# Watchdog (resets the board if the program hangs for 30 seconds).
 # Set False only while debugging.
 WATCHDOG = True
 

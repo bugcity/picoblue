@@ -2,31 +2,58 @@ import machine
 import time
 
 
-# RP2040 accepts up to about 8.3 seconds.
-DEFAULT_TIMEOUT_MS = 8000
-REBOOT_TIMEOUT_MS = 5000
+# Software watchdog.
+#
+# The RP2040 hardware watchdog cannot be stopped once started, so it kept
+# resetting the board (and dropping USB) after a PC tool such as Thonny,
+# rshell or mpremote stopped main.py. This watchdog checks from a hard timer
+# interrupt instead: it still resets the board if the program stops feeding,
+# but it stops on Ctrl-C, and a soft reset clears it.
 
-_wdt = None
+DEFAULT_TIMEOUT_MS = 30000
+CHECK_PERIOD_MS = 1000
+
+_timer = None
+_timeout_ms = DEFAULT_TIMEOUT_MS
+_last_feed = 0
+
+
+def _check(timer):
+    # Runs in interrupt context: no allocation here.
+    if time.ticks_diff(time.ticks_ms(), _last_feed) > _timeout_ms:
+        machine.reset()
 
 
 def start(timeout_ms=DEFAULT_TIMEOUT_MS):
-    """Start the hardware watchdog. It cannot be stopped once started."""
-    global _wdt
+    global _timer, _timeout_ms
 
-    if _wdt is None:
-        _wdt = machine.WDT(timeout=timeout_ms)
+    _timeout_ms = timeout_ms
+    feed()
 
-    _wdt.feed()
+    if _timer is None:
+        _timer = machine.Timer(
+            mode=machine.Timer.PERIODIC,
+            period=CHECK_PERIOD_MS,
+            callback=_check,
+            hard=True,
+        )
+
+
+def stop():
+    global _timer
+
+    if _timer is not None:
+        _timer.deinit()
+        _timer = None
 
 
 def is_running():
-    return _wdt is not None
+    return _timer is not None
 
 
 def feed():
-    """Feed the watchdog. Does nothing until start() is called."""
-    if _wdt is not None:
-        _wdt.feed()
+    global _last_feed
+    _last_feed = time.ticks_ms()
 
 
 def sleep(seconds):
@@ -44,11 +71,8 @@ def sleep(seconds):
 
 
 def reboot():
-    """Stop feeding and let the watchdog reset the board."""
-    print("Rebooting by watchdog...")
-
-    if _wdt is None:
-        machine.WDT(timeout=REBOOT_TIMEOUT_MS)
-
-    while True:
-        time.sleep(1)
+    """Reset the board."""
+    print("Rebooting...")
+    stop()
+    time.sleep(1)
+    machine.reset()
