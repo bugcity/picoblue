@@ -57,10 +57,30 @@ def main():
         zc = ZabbixClient(ZABBIX_SERVER, ZABBIX_PORT, ZABBIX_HOST)
         print(ZABBIX_HOST, zc.send(zabbix_data))
 
+failure_count = 0
 
 while True:
     try:
         main()
-    except Exception:
+        failure_count = 0
+
+    except Exception as e:
+        failure_count += 1
+        print(
+            "main error: {}, failure_count: {}".format(
+                e,
+                failure_count,
+            )
+        )
+
+        # WLANドライバを含めて完全に復旧させる
+        if failure_count >= 3:
+            print("rebooting pico")
+            time.sleep(2)
+            machine.reset()
+
+        time.sleep(10)
         continue
+
     time.sleep(INTERVAL)
+
