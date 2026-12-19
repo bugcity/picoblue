@@ -1,6 +1,8 @@
 import machine
 import time
 
+import bootinfo
+
 
 # Software watchdog.
 #
@@ -17,10 +19,16 @@ _timer = None
 _timeout_ms = DEFAULT_TIMEOUT_MS
 _last_feed = 0
 
+# Made once here: the address is not a small int, and _check must not
+# allocate.
+_SCRATCH0 = bootinfo.SCRATCH0
+_MARK_SOFT_WDT = bootinfo.MARK | bootinfo.SOFT_WDT
+
 
 def _check(timer):
     # Runs in interrupt context on 1.26+, so it must not allocate.
     if time.ticks_diff(time.ticks_ms(), _last_feed) > _timeout_ms:
+        machine.mem32[_SCRATCH0] = _MARK_SOFT_WDT
         machine.reset()
 
 
@@ -81,9 +89,11 @@ def sleep(seconds):
         time.sleep_ms(min(remain, 1000))
 
 
-def reboot():
-    """Reset the board."""
+def reboot(reason=None):
+    """Reset the board. reason (bootinfo.*) is sent after the next boot."""
     print("Rebooting...")
+    if reason is not None:
+        bootinfo.mark(reason)
     stop()
     time.sleep(1)
     machine.reset()

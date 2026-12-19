@@ -14,6 +14,9 @@ class ZabbixClient:
         self.zabbix_host = str(zabbix_host)
         # Seconds for connect and recv. Keep it under the watchdog timeout.
         self.timeout = timeout
+        # Last step of send(): "connect", "send" or "recv". After a failure
+        # it tells where the send stopped.
+        self.stage = None
 
     def send(self, data):
         self.status = None
@@ -32,15 +35,18 @@ class ZabbixClient:
         packet = b"ZBXD\1" + struct.pack("<II", len(data), 0) + data
 
         sock = None
+        self.stage = "connect"
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             sock.settimeout(self.timeout)
             watchdog.feed()
             sock.connect((self.zabbix_server, self.zabbix_port))
             watchdog.feed()
+            self.stage = "send"
             sock.send(packet)
             time.sleep(0.5)
             watchdog.feed()
+            self.stage = "recv"
             status = sock.recv(1024).decode('utf-8')
             re_status = re.compile(r'(\{.*\})')
             status = re_status.search(status).groups()[0]

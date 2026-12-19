@@ -47,7 +47,29 @@ This script operates on Raspberry Pi Pico W using MicroPython, fetching temperat
 - Wi-Fi stays connected. Each device is read in turn and the results are sent to Zabbix through a queue.
 - If a send fails, Wi-Fi is re-initialized and the same data is sent once more. If that also fails, the board is reset.
 - A watchdog resets the board if the program stops feeding it for 30 seconds anywhere, including BLE waits and Zabbix sockets. It runs from a timer interrupt, so Ctrl-C stops it.
-- On every boot the reset cause (power-on or watchdog) is appended to `log.txt` on the Pico, together with recovery failures and fatal errors.
+- Nothing is written to flash. Messages are only printed, so they show while a PC is connected.
+- Before the board resets itself, the reason is kept in the RP2040 watchdog scratch registers 0-3, which survive a reset. The next boot sends it to Zabbix as `pico.boot.reason`. A power-on clears them.
+
+## What the Pico sends about itself
+
+These values go to `ZABBIX_HOST` in the same send as the Pico's temperature. Create trapper items with these keys on that host. A key without an item only counts as `failed` in Zabbix's answer; the temperature is still stored.
+
+| Key | Type | Units | When | Value |
+| --- | --- | --- | --- | --- |
+| `pico.wifi.rssi` | Numeric (float) | dBm | every round while connected | RSSI (negative, so not unsigned) |
+| `pico.wifi.bssid` | Text | | every round while connected | MAC of the AP in use, e.g. `aa:bb:cc:dd:ee:ff`; left out if the driver returns zeros |
+| `pico.wifi.channel` | Numeric (unsigned) | | every round while connected | Wi-Fi channel |
+| `pico.wifi.reconnects` | Numeric (unsigned) | | every round | Wi-Fi reconnections since boot (the first connection is not counted) |
+| `pico.zabbix.send_fail` | Numeric (unsigned) | | every round | failed sends since boot |
+| `pico.uptime` | Numeric (unsigned) | uptime | every round | seconds since boot |
+| `pico.mem_free` | Numeric (unsigned) | B | every round | `gc.mem_free()` after `gc.collect()` |
+| `pico.loop.ms` | Numeric (unsigned) | ms | every round from the second | time the previous round took |
+| `pico.wifi.last_fail` | Text | | once, after a failed send recovered | how it started: stage and `wlan.status()`, e.g. `zbx_connect status=3` |
+| `pico.wifi.outage` | Numeric (unsigned) | s | once, after a failed send recovered | seconds from noticing the failure to the next successful send |
+| `pico.boot.reason` | Text | | once, with the first data after boot | e.g. `PWRON_RESET`, `WDT_RESET recovery_failed stage=wifi_down status=-2 rssi=-72 up=5400`, `WDT_RESET soft_wdt rssi=-70 up=86000`, `WDT_RESET unknown ...` |
+
+Stages: `wifi_down` (Wi-Fi was down or could not reconnect), `zbx_connect`, `zbx_send`, `zbx_recv`.
+`wlan.status()`: 0 down, 1 joining, 2 no IP, 3 connected, -1 failed, -2 no AP found, -3 bad password.
 
 ## Updating files on the Pico
 
